@@ -1,0 +1,130 @@
+"""TRACE Lite: интерфейс аналитика."""
+import json
+import os
+from pathlib import Path
+import networkx as nx
+import streamlit as st
+from dotenv import load_dotenv
+import ai_service as ai
+
+st.set_page_config(page_title="TRACE Lite", page_icon="🔎", layout="wide")
+load_dotenv()
+
+
+def get_key() -> str:
+    """Ключ из Secrets, затем из .env."""
+    try:
+        key = st.secrets.get("GEMINI_API_KEY")
+    except Exception:
+        key = None
+    return key or os.getenv("GEMINI_API_KEY", "")
+
+
+@st.cache_data(show_spinner=False)
+def cached_explain(facts: str, _api_key: str) -> dict:
+    """Кэш ответа модели по фактам."""
+    return ai.explain(facts, _api_key)
+
+
+def call_ai(facts: str, attempts: int | None = None) -> dict | None:
+    """Вызов AI с лимитом на сессию и понятной ошибкой."""
+    key = get_key()
+    if not key:
+        st.error("Нет ключа GEMINI_API_KEY. Оценки и граф работают без него.")
+    elif st.session_state.get("calls", 0) >= 10:
+        st.error("Достигнут лимит: 10 запросов к AI за сессию.")
+    else:
+        st.session_state["calls"] = st.session_state.get("calls", 0) + 1
+        try:
+            with st.spinner("Запрос к Gemini…"):
+                return ai.explain(facts, key, attempts) if attempts else cached_explain(facts, key)
+        except Exception as exc:
+            code = getattr(exc, "code", type(exc).__name__)
+            st.error(f"AI сейчас недоступен (код: {code}). Проверьте ключ и лимит, повторите позже.")
+    return None
+
+
+st.title("🔎 TRACE Lite")
+st.write("Помогает банковскому аналитику найти подозрительные переводы и цепочки посредников.")
+st.info("Риск-скор — подсказка, где проверить внимательнее, а не обвинение. Решение принимает человек.")
+with st.sidebar:
+    upload = st.file_uploader("CSV с транзакциями", type="csv")
+    if st.button("Загрузить тестовый пример", type="primary"):
+        st.session_state["demo"] = True
+    hops = st.radio("Соседи на графе, шагов", [1, 2], horizontal=True)
+    if st.button("Проверить подключение"):
+        test = json.dumps([{"id": "T0", "reasons": "проверка связи"}])
+        if call_ai(test, attempts=1):
+            st.success("Gemini отвечает.")
+    st.caption("1. Загрузите файл. 2. Откройте «Риски». 3. Выберите счёт на вкладке «Граф». "
+               "Демо-данные вымышленные.")
+
+source = upload or (Path(__file__).parent / "transactions.csv" if st.session_state.get("demo") else None)
+if source is None:
+    st.write("Загрузите CSV или нажмите «Загрузить тестовый пример».")
+    st.stop()
+try:
+    if upload:
+        upload.seek(0)
+    tx, accounts, paths = ai.score(ai.load_csv(source))
+except (ValueError, OSError) as exc:
+    st.error(str(exc))
+    st.stop()
+
+marked: set = st.session_state.setdefault("marked", set())
+data_tab, risk_tab, graph_tab = st.tabs(["Данные", "Риски", "Граф"])
+with data_tab:
+    a, b, c = st.columns(3)
+    a.metric("Транзакций", len(tx))
+    b.metric("Счетов", len(accounts))
+    c.metric("Общая сумма", f"{tx.amount.sum():,.0f} ₸".replace(",", " "))
+    st.dataframe(tx[ai.COLUMNS], hide_index=True)
+with risk_tab:
+    st.write(f"Высокий риск (70–100): {(tx.risk_score >= 70).sum()} операций.")
+    st.subheader("Операции")
+    st.dataframe(tx.sort_values("risk_score", ascending=False)[
+        ["transaction_id", "risk_score", "level", "reasons", "sender_account", "receiver_account", "amount"]],
+        hide_index=True)
+    st.subheader("Счета")
+    st.dataframe(accounts, hide_index=True)
+    st.download_button("Скачать results.csv",
+                       tx.sort_values("transaction_id")[["transaction_id", "risk_score"]].to_csv(index=False),
+                       "results.csv", "text/csv")
+with graph_tab:
+    account = st.selectbox("Счёт (сначала самые рискованные)", accounts.account)
+    row = accounts[accounts.account == account].iloc[0]
+    st.write(f"**{row.risk_score}/100, {row.level}.** {row.reasons}")
+    if st.button("Отметить для проверки"):
+        marked.add(account)
+    if marked:
+        st.write("Отмечены: " + ", ".join(sorted(marked)))
+    own = [p for p in paths if any(account in (r.sender_account, r.receiver_account) for r in p)]
+    for p in own[:5]:
+        route = " → ".join([p[0].sender_account] + [r.receiver_account for r in p])
+        st.write(f"Цепочка: {route} ({', '.join(r.transaction_id for r in p)})")
+    graph = nx.from_pandas_edgelist(tx, "sender_account", "receiver_account", create_using=nx.DiGraph)
+    near = set(nx.ego_graph(graph, account, radius=hops, undirected=True))
+    path_ids = {r.transaction_id for p in own for r in p}
+    edges = tx[tx.sender_account.isin(near) & tx.receiver_account.isin(near)]
+    edges = edges[(edges.sender_account == account) | (edges.receiver_account == account)
+                  | (edges.risk_score >= 40) | (hops == 2)]
+    edges = edges.assign(chain=edges.transaction_id.isin(path_ids)).sort_values(
+        ["chain", "risk_score"], ascending=False).head(60)
+    score_of = dict(zip(accounts.account, accounts.risk_score))
+    dot = ["digraph{rankdir=LR; node[style=filled,shape=box]"]
+    for n in sorted({*edges.sender_account, *edges.receiver_account}):
+        color = "salmon" if score_of[n] >= 70 else "khaki" if score_of[n] >= 40 else "lightgrey"
+        dot.append(f"{json.dumps(n)}[fillcolor={color},penwidth={3 if n == account else 1}]")
+    for r in edges.itertuples():
+        dot.append(f"{json.dumps(r.sender_account)}->{json.dumps(r.receiver_account)}"
+                   f"[label={json.dumps(f'{r.amount:,.0f} ₸')},color={'red' if r.chain else 'gray'}]")
+    st.graphviz_chart("\n".join(dot) + "}")
+    st.caption("Красный узел — высокий риск, жёлтый — средний, серый — низкий. Красные стрелки — цепочка. "
+               "Показано до 60 переводов.")
+    if st.button("Объясни этот счёт"):
+        note = call_ai(ai.build_facts(tx, account))
+        if note:
+            st.warning("Черновик AI для аналитика, проверьте по операциям.")
+            st.text(note["summary"])
+            st.text("\n".join("• " + s for s in note["what_to_check"]))
+            st.caption(f"Операции: {', '.join(note['transaction_ids'])}. Модель: {note['model']}")
