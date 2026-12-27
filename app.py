@@ -1,5 +1,7 @@
 """TRACE Lite: интерфейс аналитика."""
 import json
+import hashlib
+import io
 import os
 from pathlib import Path
 import networkx as nx
@@ -24,6 +26,7 @@ DISPLAY_COLUMNS = {
     "level": "Уровень",
     "reasons": "Причины риска",
     "account": "Счёт",
+    "on_review": "На проверке",
 }
 CRYPTO_COLUMNS = ["event_type", "timestamp", "bank_account", "wallet", "other_wallet",
                   "asset", "amount", "direction"]
@@ -82,6 +85,21 @@ def cached_explain(facts: str, _api_key: str) -> dict:
     return ai.explain(facts, _api_key)
 
 
+@st.cache_data(show_spinner="Считаю риски и строю связи…")
+def cached_analysis(file_bytes: bytes):
+    """Reuse parsed/scored content on ordinary Streamlit reruns."""
+    frame = ai.load_csv(io.BytesIO(file_bytes))
+    split_patterns = ai.find_split_merges(frame)
+    tx, accounts, paths = ai.score(frame, split_patterns=split_patterns)
+    path_ids = [[row.transaction_id for row in path] for path in paths]
+    pattern_ids = [{"sender": pattern["sender"], "target": pattern["target"],
+                    "middle_accounts": pattern["middle_accounts"],
+                    "feed_id": pattern["feed"].transaction_id,
+                    "event_ids": [row.transaction_id for row in pattern["events"]]}
+                   for pattern in split_patterns]
+    return tx, accounts, path_ids, pattern_ids
+
+
 def call_ai(facts: str, attempts: int | None = None) -> dict | None:
     """Вызов AI с лимитом на сессию и понятной ошибкой."""
     key = get_key()
@@ -120,9 +138,22 @@ if source is None:
     st.write("Загрузите CSV или нажмите «Загрузить тестовый пример».")
     st.stop()
 try:
-    if upload:
-        upload.seek(0)
-    tx, accounts, paths = ai.score(ai.load_csv(source))
+    file_bytes = upload.getvalue() if upload else source.read_bytes()
+    fingerprint = hashlib.sha256(file_bytes).hexdigest()
+    if st.session_state.get("dataset_fingerprint") != fingerprint:
+        st.session_state["dataset_fingerprint"] = fingerprint
+        st.session_state["marked"] = set()
+        st.session_state.pop("picked", None)
+        st.session_state.pop("account", None)
+        st.session_state.pop("ai_note_account", None)
+    tx, accounts, path_ids, pattern_ids = cached_analysis(file_bytes)
+    rows_by_id = {row.transaction_id: row for row in tx.itertuples(index=False)}
+    paths = [[rows_by_id[operation_id] for operation_id in path] for path in path_ids]
+    split_patterns = [{"sender": pattern["sender"], "target": pattern["target"],
+                       "middle_accounts": pattern["middle_accounts"],
+                       "feed": rows_by_id[pattern["feed_id"]],
+                       "events": [rows_by_id[operation_id] for operation_id in pattern["event_ids"]]}
+                      for pattern in pattern_ids]
 except (ValueError, OSError) as exc:
     st.error(str(exc))
     st.stop()
@@ -152,7 +183,7 @@ with risk_tab:
     picked = st.dataframe(
         ranked.rename(columns=DISPLAY_COLUMNS), hide_index=True,
         column_config={"Причины риска": st.column_config.TextColumn("Причины риска", width="large")},
-        on_select="rerun", selection_mode="multi-row",
+        on_select="rerun", selection_mode="multi-row", key=f"risk_operations_{fingerprint}",
     ).selection.rows
     if picked and st.session_state.get("picked") != picked[0]:
         st.session_state["account"] = ranked.sender_account.iloc[picked[0]]
@@ -168,8 +199,10 @@ with risk_tab:
         st.download_button("Скачать выбранные операции", selected_csv,
                            "selected_transactions.csv", "text/csv")
     st.subheader("Счета")
-    st.caption("Полная причина риска для выбранного счёта показана на вкладке «Граф».")
-    st.dataframe(accounts.drop(columns=["reasons"]).rename(columns=DISPLAY_COLUMNS), hide_index=True)
+    st.caption("Полные причины счёта также показаны на вкладке «Граф». Зелёная отметка — счёт в списке проверки.")
+    marked_accounts = accounts.assign(on_review=accounts.account.isin(marked))
+    st.dataframe(marked_accounts.rename(columns=DISPLAY_COLUMNS), hide_index=True,
+                 column_config={"Причины риска": st.column_config.TextColumn("Причины риска", width="large")})
     st.download_button("Скачать results.csv",
                        tx.sort_values("transaction_id")[["transaction_id", "risk_score"]].to_csv(index=False),
                        "results.csv", "text/csv")
@@ -178,7 +211,10 @@ with graph_tab:
     row = accounts[accounts.account == account].iloc[0]
     st.markdown(f"**{row.risk_score}/100 · {row.level} риск**")
     st.info(row.reasons)
-    if st.button("Отметить для проверки"):
+    if account in marked:
+        if st.button("Снять отметку"):
+            marked.discard(account)
+    elif st.button("Отметить для проверки"):
         marked.add(account)
     if marked:
         st.write("Отмечены: " + ", ".join(sorted(marked)))
@@ -187,16 +223,33 @@ with graph_tab:
     for p in own[:5]:
         route = " → ".join([p[0].sender_account] + [r.receiver_account for r in p])
         st.write(f"Цепочка: {route} ({', '.join(r.transaction_id for r in p)})")
+    related_splits = [pattern for pattern in split_patterns
+                      if account in {pattern["sender"], pattern["target"], *pattern["middle_accounts"]}
+                      or pattern["feed"].sender_account == account]
+    for pattern in related_splits:
+        route = (f"{pattern['feed'].sender_account} → {pattern['sender']} → "
+                 f"{' / '.join(pattern['middle_accounts'])} → {pattern['target']}")
+        ids = ", ".join(row.transaction_id for row in pattern["events"])
+        st.write(f"Схема дробления и сбора: {route} ({ids})")
     graph = nx.from_pandas_edgelist(tx, "sender_account", "receiver_account", create_using=nx.DiGraph)
     near = set(nx.ego_graph(graph, account, radius=hops, undirected=True))
     path_ids = {r.transaction_id for p in own for r in p}
     edges = tx[tx.sender_account.isin(near) & tx.receiver_account.isin(near)]
-    direct = (edges.sender_account == account) | (edges.receiver_account == account)
     edges = edges[(edges.sender_account == account) | (edges.receiver_account == account)
                   | (edges.risk_score >= 40) | (hops == 2)]
-    edges = edges.assign(chain=edges.transaction_id.isin(path_ids), direct=direct).sort_values(
+    split_ids = {row.transaction_id for pattern in related_splits for row in pattern["events"]}
+    required_ids = path_ids | split_ids
+    required_edges = tx[tx.transaction_id.isin(required_ids)]
+    edges = pd.concat([edges, required_edges]).drop_duplicates("transaction_id")
+    direct_ids = set(tx.loc[(tx.sender_account == account) | (tx.receiver_account == account), "transaction_id"])
+    edges = edges.assign(chain=edges.transaction_id.isin(required_ids),
+                         direct=(edges.sender_account == account) | (edges.receiver_account == account)).sort_values(
         ["direct", "chain", "risk_score"], ascending=False)
-    edges = edges.head(max(60, int(direct.sum())))  # прямые переводы счёта не обрезаются
+    required_mask = edges.transaction_id.isin(required_ids | direct_ids)
+    required_edges = edges[required_mask]
+    extra_edges = edges[~required_mask].head(max(0, 60 - len(required_edges)))
+    edges = pd.concat([required_edges, extra_edges]).sort_values(
+        ["direct", "chain", "risk_score"], ascending=False)
     score_of = dict(zip(accounts.account, accounts.risk_score))
     dot = ["digraph{rankdir=LR; bgcolor=\"#0e1117\"; graph[fontname=Arial]; "
            "node[style=filled,shape=box,fontname=Arial,fontcolor=\"#101820\"]; "
@@ -246,10 +299,14 @@ with graph_tab:
     if st.button("Объясни этот счёт"):
         note = call_ai(ai.build_facts(tx, account))
         if note:
-            st.warning("Черновик AI для аналитика, проверьте по операциям.")
-            st.text(note["summary"])
-            st.text("\n".join("• " + s for s in note["what_to_check"]))
-            st.caption(f"Операции: {', '.join(note['transaction_ids'])}. Модель: {note['model']}")
+            st.session_state["ai_note"] = note
+            st.session_state["ai_note_account"] = account
+    saved_note = st.session_state.get("ai_note")
+    if saved_note and st.session_state.get("ai_note_account") == account:
+        st.warning("Черновик AI для аналитика, проверьте по операциям.")
+        st.write(saved_note["summary"])
+        st.write("\n".join("• " + item for item in saved_note["what_to_check"]))
+        st.caption(f"Операции: {', '.join(saved_note['transaction_ids'])}. Модель: {saved_note['model']}")
 
 with quality_tab:
     st.subheader("Метрики качества правил")
