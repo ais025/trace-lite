@@ -105,23 +105,27 @@ with risk_tab:
     ranked = tx.sort_values("risk_score", ascending=False)[
         ["transaction_id", "risk_score", "level", "reasons", "sender_account", "receiver_account", "amount"]]
     st.caption("Отметьте строку слева, затем откройте вкладку «Граф»: там будет счёт отправителя.")
-    picked = st.dataframe(ranked.rename(columns=DISPLAY_COLUMNS), hide_index=True,
+    # Полные причины показываем ниже для выбранной операции, а не обрезаем в узкой таблице.
+    picked = st.dataframe(ranked.drop(columns=["reasons"]).rename(columns=DISPLAY_COLUMNS), hide_index=True,
                           on_select="rerun", selection_mode="single-row").selection.rows
     if picked and st.session_state.get("picked") != picked[0]:
         st.session_state["account"] = ranked.sender_account.iloc[picked[0]]
     st.session_state["picked"] = picked[0] if picked else None
     if picked:
         selected = ranked.iloc[picked[0]]
-        st.info(f"Полная причина для {selected.transaction_id}: {selected.reasons}")
+        st.markdown(f"**Причины риска для операции {selected.transaction_id}**")
+        st.info(selected.reasons)
     st.subheader("Счета")
-    st.dataframe(accounts.rename(columns=DISPLAY_COLUMNS), hide_index=True)
+    st.caption("Полная причина риска для выбранного счёта показана на вкладке «Граф».")
+    st.dataframe(accounts.drop(columns=["reasons"]).rename(columns=DISPLAY_COLUMNS), hide_index=True)
     st.download_button("Скачать results.csv",
                        tx.sort_values("transaction_id")[["transaction_id", "risk_score"]].to_csv(index=False),
                        "results.csv", "text/csv")
 with graph_tab:
     account = st.selectbox("Счёт (сначала самые рискованные)", accounts.account.tolist(), key="account")
     row = accounts[accounts.account == account].iloc[0]
-    st.write(f"**{row.risk_score}/100, {row.level}.** {row.reasons}")
+    st.markdown(f"**{row.risk_score}/100 · {row.level} риск**")
+    st.info(row.reasons)
     if st.button("Отметить для проверки"):
         marked.add(account)
     if marked:
