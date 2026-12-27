@@ -149,10 +149,13 @@ def find_split_merges(df: pd.DataFrame) -> list[dict]:
         incoming[row.receiver_account].append(row)
     patterns, seen = [], set()
     for burst in find_bursts(rows):
-        sender, start_time = burst["sender"], burst["first_time"]
+        sender = burst["sender"]
         burst_rows = [row for row in burst["rows"] if row.amount >= 50_000]
         if not burst_rows:
             continue
+        # Small transfers can precede a large incoming feed; anchor the pattern
+        # to the first substantial split payment, not to the small prelude.
+        start_time = min(row.timestamp for row in burst_rows)
         receivers = {row.receiver_account for row in burst_rows}
         if len(receivers) < 3:
             continue
@@ -239,7 +242,7 @@ def score(df: pd.DataFrame, split_patterns: list[dict] | None = None) -> tuple[p
                 night_series_ids.update(row.transaction_id for row in burst["night_rows"])
     for pattern in split_patterns:
         reason = (f"дробление и сбор: вход {pattern['feed'].amount:,.0f} ₸, "
-                  f"{len(pattern['middle_accounts'])} посредника, общий счёт {pattern['target']}")
+                  f"посредников: {len(pattern['middle_accounts'])}")
         add(pattern["events"], 92, reason)
 
     # Amounts just below common round thresholds; index by sender and recipient first.
@@ -289,9 +292,17 @@ def score(df: pd.DataFrame, split_patterns: list[dict] | None = None) -> tuple[p
         for account, value, role in ((r.sender_account, r.risk_score, "отправитель"),
                                      (r.receiver_account, got, "получатель")):
             acc_scores[account] = max(value, acc_scores.get(account, -1))
-            if value >= 40:
+            if r.reasons != "признаки риска не найдены":
                 for cause in r.reasons.split("; "):
-                    text = cause if role == "отправитель" else f"получатель операции {r.transaction_id}: {cause}"
+                    if role == "получатель":
+                        # Account age and amount-baseline rules describe the
+                        # sender, so do not attribute them to the recipient.
+                        if cause.startswith("крупный перевод с нового счёта") \
+                                or (cause.startswith("сумма в ") and "выше обычной для счёта" in cause):
+                            continue
+                        text = f"получил перевод {r.transaction_id}, отмеченный: {cause}"
+                    else:
+                        text = cause
                     acc_reasons[account].append((value, text))
     account_rows = []
     for account, value in acc_scores.items():
@@ -315,7 +326,8 @@ def build_facts(tx: pd.DataFrame, account: str) -> str:
     part = tx[(tx.sender_account == account) | (tx.receiver_account == account)].nlargest(15, "risk_score")
     return json.dumps([{"id": r.transaction_id, "time": str(r.timestamp), "amount": int(r.amount),
                         "direction": "out" if r.sender_account == account else "in",
-                        "score": int(r.risk_score), "reasons": r.reasons}
+                        "score": int(r.risk_score),
+                        "reasons": re.sub(r"\bACC\d+\b", "[счёт]", str(r.reasons), flags=re.IGNORECASE)}
                        for r in part.itertuples()], ensure_ascii=False)
 
 

@@ -22,6 +22,7 @@ DISPLAY_COLUMNS = {
     "channel": "Канал",
     "city": "Город",
     "sender_account_age_days": "Возраст счёта, дней",
+    "direction": "Направление",
     "risk_score": "Риск, 0–100",
     "level": "Уровень",
     "reasons": "Причины риска",
@@ -212,10 +213,9 @@ with graph_tab:
     st.markdown(f"**{row.risk_score}/100 · {row.level} риск**")
     st.info(row.reasons)
     if account in marked:
-        if st.button("Снять отметку"):
-            marked.discard(account)
-    elif st.button("Отметить для проверки"):
-        marked.add(account)
+        st.button("Снять отметку", on_click=marked.discard, args=(account,))
+    else:
+        st.button("Отметить для проверки", on_click=marked.add, args=(account,))
     if marked:
         st.write("Отмечены: " + ", ".join(sorted(marked)))
         st.download_button("Скачать отметки", "account\n" + "\n".join(sorted(marked)), "marked.csv")
