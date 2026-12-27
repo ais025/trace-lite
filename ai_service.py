@@ -201,9 +201,16 @@ def explain(facts: str, api_key: str, max_attempts: int = 3) -> dict:
                     break
                 if exc.code == 400 and use_schema:
                     use_schema = False
-                elif (exc.code == 429 or exc.code >= 500) and attempt < max_attempts:
-                    time.sleep(10 * attempt if exc.code == 429 else 2 ** attempt)
+                elif exc.code == 429 and attempt < max_attempts:
+                    time.sleep(10 * attempt)
                     attempt += 1
+                elif exc.code >= 500:
+                    if attempt < max_attempts:
+                        time.sleep(2 ** attempt)
+                        attempt += 1
+                    else:
+                        # A busy model should not prevent trying the next model.
+                        break
                 else:
                     raise
     raise RuntimeError("Ни одна из моделей Gemini не доступна.")
