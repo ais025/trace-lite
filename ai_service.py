@@ -1,6 +1,7 @@
 """Правила риска TRACE Lite и объяснение счёта через Gemini."""
 import json
 import time
+import numpy as np
 import pandas as pd
 from google import genai
 from google.genai import errors, types
@@ -36,6 +37,10 @@ def load_csv(source) -> pd.DataFrame:
         df[c] = pd.to_numeric(df[c], errors="coerce")
     if df.empty or df.isna().any().any() or (df["amount"] <= 0).any():
         raise ValueError("Файл пуст, есть пропуски, неверные даты (ГГГГ-ММ-ДД чч:мм:сс) или суммы.")
+    age = df["sender_account_age_days"]
+    if not np.isfinite(df["amount"]).all() or not np.isfinite(age).all() or (df["amount"] > 1e12).any() \
+            or (age < 0).any() or (age % 1 != 0).any():
+        raise ValueError("Сумма должна быть обычным числом, возраст счёта — целым числом от 0.")
     if df["transaction_id"].duplicated().any():
         raise ValueError("transaction_id должны быть уникальными.")
     if len(df) > 20000:
@@ -49,7 +54,7 @@ def find_paths(rows: list) -> tuple[list, list]:
     big = [r for r in rows if r.amount >= 100_000]
     for r in big:
         out.setdefault(r.sender_account, []).append(r)
-    chains, rings, steps = [], [], 0
+    chains, rings, steps = [], [], 0  # steps ограничивает перебор
 
     def walk(path: list) -> None:
         nonlocal steps
@@ -58,9 +63,12 @@ def find_paths(rows: list) -> tuple[list, list]:
         if len(path) >= 3 and last.receiver_account == path[0].sender_account:
             rings.append(path)
             return
-        if len(path) < 6 and steps < 100_000:
+        if len(path) < 6 and steps < 300 and len(chains) + len(rings) < 3000:
             for n in out.get(last.receiver_account, []):
                 wait = (n.timestamp - last.timestamp).total_seconds()
+                seen_accounts = {x.receiver_account for x in path}
+                if n.receiver_account in seen_accounts:
+                    continue  # не ходим по кругу внутри пути
                 if 0 < wait <= 21600 and 0.9 <= n.amount / last.amount <= 1.02:
                     grew = True
                     walk(path + [n])
@@ -68,6 +76,7 @@ def find_paths(rows: list) -> tuple[list, list]:
             chains.append(path)
 
     for r in big:
+        steps = 0
         walk([r])
     return chains, rings
 
@@ -82,10 +91,21 @@ def score(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame, list]:
             hits[r.transaction_id][reason] = points
 
     chains, rings = find_paths(rows)
-    for p in chains:
-        add(p, 85, f"цепочка из {len(p)} крупных переводов: деньги быстро уходят дальше")
-    for p in rings:
-        add(p, 90, f"кольцо из {len(p)} переводов: деньги вернулись на исходный счёт")
+    # Оставляем только самые длинные пути: вложенные не дают лишних причин и баллов
+    paths, owners = [], {}
+    for is_ring, p in sorted([(True, p) for p in rings] + [(False, p) for p in chains],
+                             key=lambda x: (not x[0], -len(x[1]))):
+        ids = [r.transaction_id for r in p]
+        if set.intersection(*(owners.get(i, set()) for i in ids)):
+            continue
+        for i in ids:
+            owners.setdefault(i, set()).add(len(paths))
+        paths.append(p)
+        fresh = [r for r in p if not any("кольцо" in t or "цепочка" in t for t in hits[r.transaction_id])]
+        if is_ring:
+            add(fresh, 90, f"кольцо из {len(p)} переводов: деньги вернулись на исходный счёт")
+        else:
+            add(fresh, 85, f"цепочка из {len(p)} крупных переводов: деньги быстро уходят дальше")
     median = df.groupby("sender_account")["amount"].median().to_dict()
     for sender, g in df.groupby("sender_account"):
         items = list(g.itertuples(index=False))
@@ -134,20 +154,13 @@ def score(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame, list]:
     acc: dict[str, tuple[int, str]] = {}
     for r in tx.itertuples():
         # Получателю обычной серии риск снижаем; участникам схем оставляем полный
-        got = r.risk_score if r.risk_score >= 80 else int(r.risk_score * 0.8)
+        got = r.risk_score if r.risk_score >= 85 else int(r.risk_score * 0.8)
         for a, s in ((r.sender_account, r.risk_score), (r.receiver_account, got)):
             if s > acc.get(a, (-1, ""))[0]:
                 acc[a] = (s, r.reasons)
     accounts = pd.DataFrame([(a, s, level(s), why) for a, (s, why) in acc.items()],
                             columns=["account", "risk_score", "level", "reasons"])
-    paths = sorted(rings + chains, key=len, reverse=True)
-    unique, seen = [], []
-    for p in paths:
-        ids = {r.transaction_id for r in p}
-        if not any(ids <= s for s in seen):
-            seen.append(ids)
-            unique.append(p)
-    return tx, accounts.sort_values("risk_score", ascending=False), unique
+    return tx, accounts.sort_values("risk_score", ascending=False), paths
 
 
 def level(value: int) -> str:

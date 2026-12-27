@@ -82,22 +82,27 @@ with data_tab:
 with risk_tab:
     st.write(f"Высокий риск (70–100): {(tx.risk_score >= 70).sum()} операций.")
     st.subheader("Операции")
-    st.dataframe(tx.sort_values("risk_score", ascending=False)[
-        ["transaction_id", "risk_score", "level", "reasons", "sender_account", "receiver_account", "amount"]],
-        hide_index=True)
+    ranked = tx.sort_values("risk_score", ascending=False)[
+        ["transaction_id", "risk_score", "level", "reasons", "sender_account", "receiver_account", "amount"]]
+    st.caption("Отметьте строку слева, затем откройте вкладку «Граф»: там будет счёт отправителя.")
+    picked = st.dataframe(ranked, hide_index=True, on_select="rerun", selection_mode="single-row").selection.rows
+    if picked and st.session_state.get("picked") != picked[0]:
+        st.session_state["account"] = ranked.sender_account.iloc[picked[0]]
+    st.session_state["picked"] = picked[0] if picked else None
     st.subheader("Счета")
     st.dataframe(accounts, hide_index=True)
     st.download_button("Скачать results.csv",
                        tx.sort_values("transaction_id")[["transaction_id", "risk_score"]].to_csv(index=False),
                        "results.csv", "text/csv")
 with graph_tab:
-    account = st.selectbox("Счёт (сначала самые рискованные)", accounts.account)
+    account = st.selectbox("Счёт (сначала самые рискованные)", accounts.account.tolist(), key="account")
     row = accounts[accounts.account == account].iloc[0]
     st.write(f"**{row.risk_score}/100, {row.level}.** {row.reasons}")
     if st.button("Отметить для проверки"):
         marked.add(account)
     if marked:
         st.write("Отмечены: " + ", ".join(sorted(marked)))
+        st.download_button("Скачать отметки", "account\n" + "\n".join(sorted(marked)), "marked.csv")
     own = [p for p in paths if any(account in (r.sender_account, r.receiver_account) for r in p)]
     for p in own[:5]:
         route = " → ".join([p[0].sender_account] + [r.receiver_account for r in p])
@@ -106,21 +111,29 @@ with graph_tab:
     near = set(nx.ego_graph(graph, account, radius=hops, undirected=True))
     path_ids = {r.transaction_id for p in own for r in p}
     edges = tx[tx.sender_account.isin(near) & tx.receiver_account.isin(near)]
+    direct = (edges.sender_account == account) | (edges.receiver_account == account)
     edges = edges[(edges.sender_account == account) | (edges.receiver_account == account)
                   | (edges.risk_score >= 40) | (hops == 2)]
-    edges = edges.assign(chain=edges.transaction_id.isin(path_ids)).sort_values(
-        ["chain", "risk_score"], ascending=False).head(60)
+    edges = edges.assign(chain=edges.transaction_id.isin(path_ids), direct=direct).sort_values(
+        ["direct", "chain", "risk_score"], ascending=False)
+    edges = edges.head(max(60, int(direct.sum())))  # прямые переводы счёта не обрезаются
     score_of = dict(zip(accounts.account, accounts.risk_score))
     dot = ["digraph{rankdir=LR; node[style=filled,shape=box]"]
     for n in sorted({*edges.sender_account, *edges.receiver_account}):
         color = "salmon" if score_of[n] >= 70 else "khaki" if score_of[n] >= 40 else "lightgrey"
-        dot.append(f"{json.dumps(n)}[fillcolor={color},penwidth={3 if n == account else 1}]")
+        sends, gets = n in set(edges.sender_account), n in set(edges.receiver_account)
+        role = "посредник" if sends and gets else "отправитель" if sends else "получатель"
+        dot.append(f"{json.dumps(n)}[label={json.dumps(n + chr(10) + role, ensure_ascii=False)},fillcolor={color},penwidth={3 if n == account else 1}]")
     for r in edges.itertuples():
         dot.append(f"{json.dumps(r.sender_account)}->{json.dumps(r.receiver_account)}"
                    f"[label={json.dumps(f'{r.amount:,.0f} ₸')},color={'red' if r.chain else 'gray'}]")
     st.graphviz_chart("\n".join(dot) + "}")
     st.caption("Красный узел — высокий риск, жёлтый — средний, серый — низкий. Красные стрелки — цепочка. "
-               "Показано до 60 переводов.")
+               "Роли — по переводам на этом графе. Все прямые переводы показаны, прочие ограничены.")
+    st.write("Операции счёта по времени")
+    st.dataframe(tx[(tx.sender_account == account) | (tx.receiver_account == account)][
+        ["timestamp", "transaction_id", "sender_account", "receiver_account", "amount", "risk_score"]],
+        hide_index=True)
     if st.button("Объясни этот счёт"):
         note = call_ai(ai.build_facts(tx, account))
         if note:
