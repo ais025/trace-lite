@@ -10,6 +10,21 @@ import ai_service as ai
 st.set_page_config(page_title="TRACE Lite", page_icon="🔎", layout="wide")
 load_dotenv()
 
+DISPLAY_COLUMNS = {
+    "transaction_id": "Операция",
+    "timestamp": "Дата и время",
+    "sender_account": "Счёт отправителя",
+    "receiver_account": "Счёт получателя",
+    "amount": "Сумма, ₸",
+    "channel": "Канал",
+    "city": "Город",
+    "sender_account_age_days": "Возраст счёта, дней",
+    "risk_score": "Риск, 0–100",
+    "level": "Уровень",
+    "reasons": "Причины риска",
+    "account": "Счёт",
+}
+
 
 def get_key() -> str:
     """Ключ из Secrets, затем из .env."""
@@ -78,19 +93,28 @@ with data_tab:
     a.metric("Транзакций", len(tx))
     b.metric("Счетов", len(accounts))
     c.metric("Общая сумма", f"{tx.amount.sum():,.0f} ₸".replace(",", " "))
-    st.dataframe(tx[ai.COLUMNS], hide_index=True)
+    st.dataframe(tx[ai.COLUMNS].rename(columns=DISPLAY_COLUMNS), hide_index=True)
 with risk_tab:
     st.write(f"Высокий риск (70–100): {(tx.risk_score >= 70).sum()} операций.")
+    with st.expander("Свой признак: дробление и повторный сбор средств"):
+        st.write("Система ищет крупные входящие переводы, последующее распределение средств "
+                 "между несколькими счетами и новые крупные переводы от них на один общий счёт. "
+                 "Такой рисунок может указывать на сложную цепочку посредников и помогает "
+                 "аналитику выбрать операции для проверки.")
     st.subheader("Операции")
     ranked = tx.sort_values("risk_score", ascending=False)[
         ["transaction_id", "risk_score", "level", "reasons", "sender_account", "receiver_account", "amount"]]
     st.caption("Отметьте строку слева, затем откройте вкладку «Граф»: там будет счёт отправителя.")
-    picked = st.dataframe(ranked, hide_index=True, on_select="rerun", selection_mode="single-row").selection.rows
+    picked = st.dataframe(ranked.rename(columns=DISPLAY_COLUMNS), hide_index=True,
+                          on_select="rerun", selection_mode="single-row").selection.rows
     if picked and st.session_state.get("picked") != picked[0]:
         st.session_state["account"] = ranked.sender_account.iloc[picked[0]]
     st.session_state["picked"] = picked[0] if picked else None
+    if picked:
+        selected = ranked.iloc[picked[0]]
+        st.info(f"Полная причина для {selected.transaction_id}: {selected.reasons}")
     st.subheader("Счета")
-    st.dataframe(accounts, hide_index=True)
+    st.dataframe(accounts.rename(columns=DISPLAY_COLUMNS), hide_index=True)
     st.download_button("Скачать results.csv",
                        tx.sort_values("transaction_id")[["transaction_id", "risk_score"]].to_csv(index=False),
                        "results.csv", "text/csv")
@@ -118,7 +142,9 @@ with graph_tab:
         ["direct", "chain", "risk_score"], ascending=False)
     edges = edges.head(max(60, int(direct.sum())))  # прямые переводы счёта не обрезаются
     score_of = dict(zip(accounts.account, accounts.risk_score))
-    dot = ["digraph{rankdir=LR; node[style=filled,shape=box]"]
+    dot = ["digraph{rankdir=LR; bgcolor=\"#0e1117\"; graph[fontname=Arial]; "
+           "node[style=filled,shape=box,fontname=Arial,fontcolor=\"#101820\"]; "
+           "edge[fontname=Arial,fontcolor=\"#f2f4f8\"]"]
     for n in sorted({*edges.sender_account, *edges.receiver_account}):
         color = "salmon" if score_of[n] >= 70 else "khaki" if score_of[n] >= 40 else "lightgrey"
         sends, gets = n in set(edges.sender_account), n in set(edges.receiver_account)
@@ -126,14 +152,14 @@ with graph_tab:
         dot.append(f"{json.dumps(n)}[label={json.dumps(n + chr(10) + role, ensure_ascii=False)},fillcolor={color},penwidth={3 if n == account else 1}]")
     for r in edges.itertuples():
         dot.append(f"{json.dumps(r.sender_account)}->{json.dumps(r.receiver_account)}"
-                   f"[label={json.dumps(f'{r.amount:,.0f} ₸')},color={'red' if r.chain else 'gray'}]")
+                   f"[label={json.dumps(f'{r.amount:,.0f} ₸', ensure_ascii=False)},color={'red' if r.chain else 'gray'}]")
     st.graphviz_chart("\n".join(dot) + "}")
     st.caption("Красный узел — высокий риск, жёлтый — средний, серый — низкий. Красные стрелки — цепочка. "
                "Роли — по переводам на этом графе. Все прямые переводы показаны, прочие ограничены.")
     st.write("Операции счёта по времени")
     st.dataframe(tx[(tx.sender_account == account) | (tx.receiver_account == account)][
-        ["timestamp", "transaction_id", "sender_account", "receiver_account", "amount", "risk_score"]],
-        hide_index=True)
+        ["timestamp", "transaction_id", "sender_account", "receiver_account", "amount", "risk_score"]]
+        .rename(columns=DISPLAY_COLUMNS), hide_index=True)
     if st.button("Объясни этот счёт"):
         note = call_ai(ai.build_facts(tx, account))
         if note:
