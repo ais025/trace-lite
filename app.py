@@ -310,8 +310,9 @@ with crypto_tab:
                 st.info("В этом файле нет прямой записи для выбранного счёта.")
             else:
                 nearby = set(nx.ego_graph(link_graph, crypto_account, radius=2, undirected=True))
-                shown = [(start, end, event) for start, end, event in edge_specs
-                         if start in nearby and end in nearby]
+                shown_positions = [idx for idx, (start, end, _) in enumerate(edge_specs)
+                                   if start in nearby and end in nearby]
+                shown = [edge_specs[idx] for idx in shown_positions]
                 dot = ["digraph{rankdir=LR; bgcolor=\"#0e1117\"; node[style=filled,fontname=Arial]; "
                        "edge[fontname=Arial,fontcolor=\"#f2f4f8\"]"]
                 for node in sorted(nearby):
@@ -327,8 +328,9 @@ with crypto_tab:
                     dot.append(f"{json.dumps(start)}->{json.dumps(end)}[label={json.dumps(label, ensure_ascii=False)},"
                                f"color={'red' if crypto_account in (start, end) else 'gray'}]")
                 st.graphviz_chart("\n".join(dot) + "}")
-                display_crypto = crypto[["timestamp", "event_type", "bank_account", "wallet", "other_wallet",
-                                         "amount", "asset", "direction"]].rename(columns={
+                display_crypto = crypto.iloc[shown_positions][
+                    ["timestamp", "event_type", "bank_account", "wallet", "other_wallet",
+                     "amount", "asset", "direction"]].rename(columns={
                     "timestamp": "Дата и время", "event_type": "Тип события", "bank_account": "Счёт",
                     "wallet": "Кошелёк", "other_wallet": "Следующий кошелёк", "amount": "Сумма",
                     "asset": "Актив", "direction": "Направление",
