@@ -104,20 +104,26 @@ with risk_tab:
     st.subheader("Операции")
     ranked = tx.sort_values("risk_score", ascending=False)[
         ["transaction_id", "risk_score", "level", "reasons", "sender_account", "receiver_account", "amount"]]
-    st.caption("Отметьте строку слева, затем откройте вкладку «Граф»: там будет счёт отправителя.")
+    st.caption("Выберите одну или несколько операций слева. Вкладка «Граф» откроет счёт отправителя первой выбранной операции.")
     # Причины остаются видимыми в таблице; выбранная операция также раскрывается ниже целиком.
     picked = st.dataframe(
         ranked.rename(columns=DISPLAY_COLUMNS), hide_index=True,
         column_config={"Причины риска": st.column_config.TextColumn("Причины риска", width="large")},
-        on_select="rerun", selection_mode="single-row",
+        on_select="rerun", selection_mode="multi-row",
     ).selection.rows
     if picked and st.session_state.get("picked") != picked[0]:
         st.session_state["account"] = ranked.sender_account.iloc[picked[0]]
     st.session_state["picked"] = picked[0] if picked else None
     if picked:
-        selected = ranked.iloc[picked[0]]
-        st.markdown(f"**Причины риска для операции {selected.transaction_id}**")
-        st.info(selected.reasons)
+        selected_rows = ranked.iloc[list(picked)]
+        st.caption(f"Выбрано операций: {len(selected_rows)}")
+        for selected in selected_rows.itertuples():
+            st.markdown(f"**Причины риска для операции {selected.transaction_id}**")
+            st.info(selected.reasons)
+        selected_ids = set(selected_rows.transaction_id)
+        selected_csv = tx[tx.transaction_id.isin(selected_ids)].to_csv(index=False)
+        st.download_button("Скачать выбранные операции", selected_csv,
+                           "selected_transactions.csv", "text/csv")
     st.subheader("Счета")
     st.caption("Полная причина риска для выбранного счёта показана на вкладке «Граф».")
     st.dataframe(accounts.drop(columns=["reasons"]).rename(columns=DISPLAY_COLUMNS), hide_index=True)
