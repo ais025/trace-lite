@@ -105,9 +105,12 @@ with risk_tab:
     ranked = tx.sort_values("risk_score", ascending=False)[
         ["transaction_id", "risk_score", "level", "reasons", "sender_account", "receiver_account", "amount"]]
     st.caption("Отметьте строку слева, затем откройте вкладку «Граф»: там будет счёт отправителя.")
-    # Полные причины показываем ниже для выбранной операции, а не обрезаем в узкой таблице.
-    picked = st.dataframe(ranked.drop(columns=["reasons"]).rename(columns=DISPLAY_COLUMNS), hide_index=True,
-                          on_select="rerun", selection_mode="single-row").selection.rows
+    # Причины остаются видимыми в таблице; выбранная операция также раскрывается ниже целиком.
+    picked = st.dataframe(
+        ranked.rename(columns=DISPLAY_COLUMNS), hide_index=True,
+        column_config={"Причины риска": st.column_config.TextColumn("Причины риска", width="large")},
+        on_select="rerun", selection_mode="single-row",
+    ).selection.rows
     if picked and st.session_state.get("picked") != picked[0]:
         st.session_state["account"] = ranked.sender_account.iloc[picked[0]]
     st.session_state["picked"] = picked[0] if picked else None
