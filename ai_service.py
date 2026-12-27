@@ -31,11 +31,13 @@ def load_csv(source) -> pd.DataFrame:
     missing = [c for c in COLUMNS if c not in df.columns]
     if missing:
         raise ValueError("Нет колонок: " + ", ".join(missing))
-    df = df[COLUMNS].copy()
+    # Optional ground-truth label is used only for quality metrics, never as a scoring feature.
+    label_col = next((c for c in ("label", "is_suspicious", "is_fraud") if c in df.columns), None)
+    df = df[COLUMNS + ([label_col] if label_col else [])].copy()
     df["timestamp"] = pd.to_datetime(df["timestamp"], errors="coerce", format="%Y-%m-%d %H:%M:%S")
     for c in ("amount", "sender_account_age_days"):
         df[c] = pd.to_numeric(df[c], errors="coerce")
-    if df.empty or df.isna().any().any() or (df["amount"] <= 0).any():
+    if df.empty or df[COLUMNS].isna().any().any() or (df["amount"] <= 0).any():
         raise ValueError("Файл пуст, есть пропуски, неверные даты (ГГГГ-ММ-ДД чч:мм:сс) или суммы.")
     age = df["sender_account_age_days"]
     if not np.isfinite(df["amount"]).all() or not np.isfinite(age).all() or (df["amount"] > 1e12).any() \

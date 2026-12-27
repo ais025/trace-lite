@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import networkx as nx
+import pandas as pd
 import streamlit as st
 from dotenv import load_dotenv
 import ai_service as ai
@@ -24,6 +25,46 @@ DISPLAY_COLUMNS = {
     "reasons": "Причины риска",
     "account": "Счёт",
 }
+CRYPTO_COLUMNS = ["event_type", "timestamp", "bank_account", "wallet", "other_wallet",
+                  "asset", "amount", "direction"]
+
+
+def load_crypto_csv(source) -> pd.DataFrame:
+    """Load the optional synthetic bank-wallet bridge and wallet transfer CSV."""
+    try:
+        frame = pd.read_csv(source, dtype=str, encoding="utf-8-sig").fillna("")
+    except Exception as exc:
+        raise ValueError("Не удалось прочитать крипто-CSV. Нужен файл UTF-8 с запятыми.") from exc
+    missing = [column for column in CRYPTO_COLUMNS if column not in frame.columns]
+    if missing:
+        raise ValueError("В крипто-CSV нет колонок: " + ", ".join(missing))
+    frame = frame[CRYPTO_COLUMNS].copy()
+    frame["timestamp"] = pd.to_datetime(frame["timestamp"], errors="coerce", format="%Y-%m-%d %H:%M:%S")
+    frame["amount"] = pd.to_numeric(frame["amount"], errors="coerce")
+    valid_types = {"bank_link", "crypto_transfer"}
+    if frame.empty or frame["timestamp"].isna().any() or frame["amount"].isna().any() \
+            or (frame["amount"] <= 0).any() or not set(frame["event_type"]).issubset(valid_types):
+        raise ValueError("Проверьте тип события, дату и положительную сумму в крипто-CSV.")
+    bank_link = frame["event_type"] == "bank_link"
+    transfer = frame["event_type"] == "crypto_transfer"
+    if (frame.loc[bank_link, ["bank_account", "wallet", "direction"]] == "").any().any() \
+            or not set(frame.loc[bank_link, "direction"]).issubset({"bank_to_wallet", "wallet_to_bank"}):
+        raise ValueError("Для bank_link нужны bank_account, wallet и направление bank_to_wallet или wallet_to_bank.")
+    if (frame.loc[transfer, ["wallet", "other_wallet"]] == "").any().any():
+        raise ValueError("Для crypto_transfer нужны кошелёк отправителя и кошелёк получателя.")
+    if (frame["asset"] == "").any():
+        raise ValueError("Для каждой операции укажите asset (например, KZT или USDT).")
+    return frame.sort_values("timestamp").reset_index(drop=True)
+
+
+def label_as_bool(values: pd.Series) -> pd.Series | None:
+    """Map common binary labels to booleans; reject unknown schemes instead of guessing."""
+    positive = {"1", "true", "yes", "fraud", "suspicious", "positive", "мошенничество", "подозрительная"}
+    negative = {"0", "false", "no", "normal", "legit", "negative", "обычная", "неподозрительная"}
+    normalized = values.astype(str).str.strip().str.lower()
+    if not set(normalized).issubset(positive | negative):
+        return None
+    return normalized.isin(positive)
 
 
 def get_key() -> str:
@@ -87,7 +128,9 @@ except (ValueError, OSError) as exc:
     st.stop()
 
 marked: set = st.session_state.setdefault("marked", set())
-data_tab, risk_tab, graph_tab = st.tabs(["Данные", "Риски", "Граф"])
+data_tab, risk_tab, graph_tab, quality_tab, crypto_tab = st.tabs(
+    ["Данные", "Риски", "Граф", "Качество", "Крипто-связи"]
+)
 with data_tab:
     a, b, c = st.columns(3)
     a.metric("Транзакций", len(tx))
@@ -169,10 +212,37 @@ with graph_tab:
     st.graphviz_chart("\n".join(dot) + "}")
     st.caption("Красный узел — высокий риск, жёлтый — средний, серый — низкий. Красные стрелки — цепочка. "
                "Роли — по переводам на этом графе. Все прямые переводы показаны, прочие ограничены.")
+    with st.expander("Найти сообщества связанных счетов"):
+        community_graph = nx.from_pandas_edgelist(tx, "sender_account", "receiver_account", create_using=nx.Graph)
+        communities = sorted(nx.community.louvain_communities(community_graph, seed=17),
+                             key=lambda group: (-len(group), sorted(group)[0]))
+        community_rows = []
+        for idx, members in enumerate(communities, start=1):
+            risky = sorted((member for member in members if score_of.get(member, 0) >= 70),
+                           key=lambda member: (-score_of[member], member))
+            community_rows.append({
+                "Группа": f"Группа {idx}",
+                "Счетов": len(members),
+                "Счетов с высоким риском": len(risky),
+                "Примеры счетов": ", ".join(risky[:5]) or "нет",
+            })
+        st.write(f"Найдено групп: {len(communities)}. Это группы связей в транзакциях, не доказательство общего владельца.")
+        st.dataframe(pd.DataFrame(community_rows), hide_index=True)
+        community_csv = pd.DataFrame([
+            {"community": f"Группа {idx}", "account": member, "risk_score": score_of.get(member, 0)}
+            for idx, members in enumerate(communities, start=1) for member in sorted(members)
+        ]).to_csv(index=False)
+        st.download_button("Скачать сообщества CSV", community_csv, "account_communities.csv", "text/csv")
     st.write("Операции счёта по времени")
-    st.dataframe(tx[(tx.sender_account == account) | (tx.receiver_account == account)][
-        ["timestamp", "transaction_id", "sender_account", "receiver_account", "amount", "risk_score"]]
-        .rename(columns=DISPLAY_COLUMNS), hide_index=True)
+    account_operations = tx[(tx.sender_account == account) | (tx.receiver_account == account)].copy()
+    account_operations.insert(0, "focus_account", account)
+    account_operations.insert(1, "direction", account_operations.sender_account.map(
+        lambda sender: "исходящий" if sender == account else "входящий"))
+    st.dataframe(account_operations[["timestamp", "transaction_id", "direction", "sender_account",
+                                    "receiver_account", "amount", "risk_score", "reasons"]]
+        .rename(columns={**DISPLAY_COLUMNS, "focus_account": "Счёт"}), hide_index=True)
+    st.download_button("Скачать отчёт по счёту CSV", account_operations.to_csv(index=False),
+                       f"account_report_{account}.csv", "text/csv")
     if st.button("Объясни этот счёт"):
         note = call_ai(ai.build_facts(tx, account))
         if note:
@@ -180,3 +250,87 @@ with graph_tab:
             st.text(note["summary"])
             st.text("\n".join("• " + s for s in note["what_to_check"]))
             st.caption(f"Операции: {', '.join(note['transaction_ids'])}. Модель: {note['model']}")
+
+with quality_tab:
+    st.subheader("Метрики качества правил")
+    label_col = next((col for col in ("label", "is_suspicious", "is_fraud") if col in tx.columns), None)
+    if label_col is None:
+        st.info("Для precision и recall нужен CSV с колонкой разметки: label, is_suspicious или is_fraud. "
+                "В демо-разметки нет, поэтому метрики не выдумываем.")
+    else:
+        truth = label_as_bool(tx[label_col])
+        if truth is None:
+            st.warning("Не удалось распознать значения разметки. Используйте 0/1, true/false, "
+                       "normal/suspicious или обычная/подозрительная.")
+        else:
+            predicted = tx.risk_score >= 70
+            tp = int((predicted & truth).sum())
+            fp = int((predicted & ~truth).sum())
+            fn = int((~predicted & truth).sum())
+            precision = tp / (tp + fp) if tp + fp else 0.0
+            recall = tp / (tp + fn) if tp + fn else 0.0
+            a, b, c = st.columns(3)
+            a.metric("Precision", f"{precision:.1%}")
+            b.metric("Recall", f"{recall:.1%}")
+            c.metric("Порог высокого риска", "70")
+            st.caption(f"TP: {tp} · FP: {fp} · FN: {fn}. Положительный класс — подозрительная операция.")
+
+with crypto_tab:
+    st.subheader("Связи банковских счетов и криптокошельков")
+    st.write("Загрузите CSV с банковскими связями и переводами между кошельками. "
+             "Можно использовать приложенный вымышленный пример.")
+    crypto_upload = st.file_uploader("CSV крипто-связей", type="csv", key="crypto_upload")
+    crypto_source = crypto_upload or (Path(__file__).parent / "crypto_transactions.csv"
+                                      if st.session_state.get("demo") else None)
+    st.caption("Демо-связи полностью синтетические. Связь в графе не доказывает, кто владеет кошельком.")
+    if crypto_source is None:
+        st.info("Сначала загрузите транзакции или включите тестовый пример, затем добавьте крипто-CSV.")
+    else:
+        try:
+            if crypto_upload:
+                crypto_upload.seek(0)
+            crypto = load_crypto_csv(crypto_source)
+        except ValueError as exc:
+            st.error(str(exc))
+        else:
+            default_index = accounts.account.tolist().index(account) if account in accounts.account.tolist() else 0
+            crypto_account = st.selectbox("Банковский счёт для поиска связи", accounts.account.tolist(),
+                                          index=default_index, key="crypto_account")
+            link_graph = nx.DiGraph()
+            edge_specs = []
+            for event in crypto.itertuples(index=False):
+                if event.event_type == "bank_link":
+                    start, end = ((event.bank_account, event.wallet) if event.direction == "bank_to_wallet"
+                                  else (event.wallet, event.bank_account))
+                else:
+                    start, end = event.wallet, event.other_wallet
+                edge_specs.append((start, end, event))
+                link_graph.add_edge(start, end)
+            if crypto_account not in link_graph:
+                st.info("В этом файле нет прямой записи для выбранного счёта.")
+            else:
+                nearby = set(nx.ego_graph(link_graph, crypto_account, radius=2, undirected=True))
+                shown = [(start, end, event) for start, end, event in edge_specs
+                         if start in nearby and end in nearby]
+                dot = ["digraph{rankdir=LR; bgcolor=\"#0e1117\"; node[style=filled,fontname=Arial]; "
+                       "edge[fontname=Arial,fontcolor=\"#f2f4f8\"]"]
+                for node in sorted(nearby):
+                    is_account = node in set(accounts.account)
+                    fill = "salmon" if is_account and score_of.get(node, 0) >= 70 else "khaki" \
+                        if is_account and score_of.get(node, 0) >= 40 else "lightgrey" if is_account else "lightblue"
+                    role = "банковский счёт" if is_account else "криптокошелёк"
+                    dot.append(f"{json.dumps(node)}[label={json.dumps(node + chr(10) + role, ensure_ascii=False)},"
+                               f"shape={'box' if is_account else 'ellipse'},fillcolor={fill},"
+                               f"penwidth={3 if node == crypto_account else 1}]")
+                for start, end, event in shown:
+                    label = f"{event.amount:,.0f} {event.asset}"
+                    dot.append(f"{json.dumps(start)}->{json.dumps(end)}[label={json.dumps(label, ensure_ascii=False)},"
+                               f"color={'red' if crypto_account in (start, end) else 'gray'}]")
+                st.graphviz_chart("\n".join(dot) + "}")
+                display_crypto = crypto[["timestamp", "event_type", "bank_account", "wallet", "other_wallet",
+                                         "amount", "asset", "direction"]].rename(columns={
+                    "timestamp": "Дата и время", "event_type": "Тип события", "bank_account": "Счёт",
+                    "wallet": "Кошелёк", "other_wallet": "Следующий кошелёк", "amount": "Сумма",
+                    "asset": "Актив", "direction": "Направление",
+                })
+                st.dataframe(display_crypto, hide_index=True)
