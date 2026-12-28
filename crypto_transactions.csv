@@ -1,8 +1,8 @@
 event_type,timestamp,bank_account,wallet,other_wallet,asset,amount,direction
-bank_link,2026-11-24 16:30:44,ACC0007,WALLET_A,,KZT,211900,bank_to_wallet
-crypto_transfer,2026-11-24 16:48:00,,WALLET_A,WALLET_B,USDT,4900,transfer
-crypto_transfer,2026-11-24 17:04:00,,WALLET_B,WALLET_C,USDT,4800,transfer
-bank_link,2026-11-24 17:30:00,ACC0018,WALLET_C,,KZT,204000,wallet_to_bank
-bank_link,2026-11-26 14:30:00,ACC0217,WALLET_D,,KZT,850000,bank_to_wallet
-crypto_transfer,2026-11-26 14:55:00,,WALLET_D,WALLET_E,USDT,14200,transfer
+bank_link,2026-11-24 19:50:00,ACC0188,WALLET_A,,KZT,200000,bank_to_wallet
+crypto_transfer,2026-11-24 20:05:00,,WALLET_A,WALLET_B,USDT,400,transfer
+crypto_transfer,2026-11-24 20:20:00,,WALLET_B,WALLET_C,USDT,395,transfer
+bank_link,2026-11-24 20:40:00,ACC0018,WALLET_C,,KZT,195000,wallet_to_bank
+bank_link,2026-11-25 14:10:00,ACC0137,WALLET_D,,KZT,840000,bank_to_wallet
+crypto_transfer,2026-11-25 14:30:00,,WALLET_D,WALLET_E,USDT,1600,transfer
 bank_link,2026-11-28 09:49:38,ACC0022,WALLET_F,,KZT,7000,wallet_to_bank

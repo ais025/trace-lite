@@ -22,12 +22,12 @@ DISPLAY_COLUMNS = {
     "channel": "Канал",
     "city": "Город",
     "sender_account_age_days": "Возраст счёта, дней",
-    "direction": "Направление",
     "risk_score": "Риск, 0–100",
     "level": "Уровень",
     "reasons": "Причины риска",
     "account": "Счёт",
     "on_review": "На проверке",
+    "direction": "Направление",
 }
 CRYPTO_COLUMNS = ["event_type", "timestamp", "bank_account", "wallet", "other_wallet",
                   "asset", "amount", "direction"]
@@ -86,7 +86,7 @@ def cached_explain(facts: str, _api_key: str) -> dict:
     return ai.explain(facts, _api_key)
 
 
-@st.cache_data(show_spinner="Считаю риски и строю связи…")
+@st.cache_data(show_spinner=False)
 def cached_analysis(file_bytes: bytes):
     """Reuse parsed/scored content on ordinary Streamlit reruns."""
     frame = ai.load_csv(io.BytesIO(file_bytes))
@@ -144,6 +144,7 @@ try:
     if st.session_state.get("dataset_fingerprint") != fingerprint:
         st.session_state["dataset_fingerprint"] = fingerprint
         st.session_state["marked"] = set()
+        st.session_state["marked_ops"] = set()
         st.session_state.pop("picked", None)
         st.session_state.pop("account", None)
         st.session_state.pop("ai_note_account", None)
@@ -160,6 +161,7 @@ except (ValueError, OSError) as exc:
     st.stop()
 
 marked: set = st.session_state.setdefault("marked", set())
+marked_ops: set = st.session_state.setdefault("marked_ops", set())
 data_tab, risk_tab, graph_tab, quality_tab, crypto_tab = st.tabs(
     ["Данные", "Риски", "Граф", "Качество", "Крипто-связи"]
 )
@@ -196,9 +198,17 @@ with risk_tab:
             st.markdown(f"**Причины риска для операции {selected.transaction_id}**")
             st.info(selected.reasons)
         selected_ids = set(selected_rows.transaction_id)
+        st.button("Отметить выбранные операции", on_click=marked_ops.update, args=(selected_ids,))
+        st.button("Снять отметку с выбранных", on_click=marked_ops.difference_update, args=(selected_ids,))
+        st.success(f"Откройте вкладку «Граф»: там счёт {st.session_state.get('account')} и его цепочки.")
         selected_csv = tx[tx.transaction_id.isin(selected_ids)].to_csv(index=False)
         st.download_button("Скачать выбранные операции", selected_csv,
                            "selected_transactions.csv", "text/csv")
+    if marked_ops:
+        st.write("Операции на проверке: " + ", ".join(sorted(marked_ops)))
+        st.download_button("Скачать отмеченные операции",
+                           tx[tx.transaction_id.isin(marked_ops)].to_csv(index=False),
+                           "marked_operations.csv", "text/csv")
     st.subheader("Счета")
     st.caption("Полные причины счёта также показаны на вкладке «Граф». Зелёная отметка — счёт в списке проверки.")
     marked_accounts = accounts.assign(on_review=accounts.account.isin(marked))
@@ -247,21 +257,36 @@ with graph_tab:
         ["direct", "chain", "risk_score"], ascending=False)
     required_mask = edges.transaction_id.isin(required_ids | direct_ids)
     required_edges = edges[required_mask]
-    extra_edges = edges[~required_mask].head(max(0, 60 - len(required_edges)))
+    shown = {account, *required_edges.sender_account, *required_edges.receiver_account}
+    pool, chosen = edges[~required_mask], []
+    while len(chosen) < 60 - len(required_edges):
+        touch = pool[(pool.sender_account.isin(shown) | pool.receiver_account.isin(shown))
+                     & ~pool.index.isin(chosen)]
+        if touch.empty:
+            break
+        chosen.append(touch.index[0])
+        shown |= {touch.sender_account.iloc[0], touch.receiver_account.iloc[0]}
+    extra_edges = pool.loc[chosen]
     edges = pd.concat([required_edges, extra_edges]).sort_values(
         ["direct", "chain", "risk_score"], ascending=False)
     score_of = dict(zip(accounts.account, accounts.risk_score))
     dot = ["digraph{rankdir=LR; bgcolor=\"#0e1117\"; graph[fontname=Arial]; "
            "node[style=filled,shape=box,fontname=Arial,fontcolor=\"#101820\"]; "
            "edge[fontname=Arial,fontcolor=\"#f2f4f8\"]"]
+    roles = {}
+    for p in related_splits:
+        roles.update({m: "посредник" for m in p["middle_accounts"]})
+        roles.update({p["feed"].sender_account: "источник", p["sender"]: "распределитель",
+                      p["target"]: "сборщик"})
     for n in sorted({*edges.sender_account, *edges.receiver_account}):
         color = "salmon" if score_of[n] >= 70 else "khaki" if score_of[n] >= 40 else "lightgrey"
         sends, gets = n in set(edges.sender_account), n in set(edges.receiver_account)
         role = "посредник" if sends and gets else "отправитель" if sends else "получатель"
+        role = roles.get(n, role)
         dot.append(f"{json.dumps(n)}[label={json.dumps(n + chr(10) + role, ensure_ascii=False)},fillcolor={color},penwidth={3 if n == account else 1}]")
     for r in edges.itertuples():
         dot.append(f"{json.dumps(r.sender_account)}->{json.dumps(r.receiver_account)}"
-                   f"[label={json.dumps(f'{r.amount:,.0f} ₸', ensure_ascii=False)},color={'red' if r.chain else 'gray'}]")
+                   f"[label={json.dumps(f'{r.timestamp:%d.%m %H:%M}' + chr(10) + f'{r.amount:,.0f} ₸', ensure_ascii=False)},color={'red' if r.chain else 'gray'}]")
     st.graphviz_chart("\n".join(dot) + "}")
     st.caption("Красный узел — высокий риск, жёлтый — средний, серый — низкий. Красные стрелки — цепочка. "
                "Роли — по переводам на этом графе. Все прямые переводы показаны, прочие ограничены.")
@@ -304,8 +329,8 @@ with graph_tab:
     saved_note = st.session_state.get("ai_note")
     if saved_note and st.session_state.get("ai_note_account") == account:
         st.warning("Черновик AI для аналитика, проверьте по операциям.")
-        st.write(saved_note["summary"])
-        st.write("\n".join("• " + item for item in saved_note["what_to_check"]))
+        st.text(saved_note["summary"])
+        st.text("\n".join("• " + item for item in saved_note["what_to_check"]))
         st.caption(f"Операции: {', '.join(saved_note['transaction_ids'])}. Модель: {saved_note['model']}")
 
 with quality_tab:
@@ -353,6 +378,8 @@ with crypto_tab:
             default_index = accounts.account.tolist().index(account) if account in accounts.account.tolist() else 0
             crypto_account = st.selectbox("Банковский счёт для поиска связи", accounts.account.tolist(),
                                           index=default_index, key="crypto_account")
+            info = accounts[accounts.account == crypto_account].iloc[0]
+            st.info(f"{info.risk_score}/100 · {info.level} риск. {info.reasons}")
             link_graph = nx.DiGraph()
             edge_specs = []
             for event in crypto.itertuples(index=False):
