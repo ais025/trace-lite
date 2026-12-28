@@ -1,18 +1,19 @@
 # TRACE Lite
 
-TRACE Lite is a synthetic-data prototype for transaction review. It assigns a rule-based risk score from 0 to 100, shows the reasons, traces connected transfers, and can prepare an AI draft for an analyst.
+TRACE Lite — прототип для первичной проверки банковских переводов на синтетических данных. Он присваивает операциям объяснимый риск-скор от 0 до 100, показывает причины и помогает просматривать цепочки переводов. Риск-скор — подсказка для аналитика, а не вывод о нарушении.
 
-## What the app does
+## Возможности
 
-- Validates uploaded transaction CSV files and shows transaction count, account count, and total amount.
-- Scores transactions and accounts with explanations. Analysts can select, mark, and download operations for review.
-- Finds transfer chains and rings, and detects a custom split-and-collect pattern: a substantial incoming transfer, several outgoing branches, then transfers from those branches to one destination with comparable totals.
-- Shows direct and one- or two-step account links. The graph labels source, distributor, intermediaries, and collector when a split-and-collect pattern is found. Connected account communities can be downloaded as CSV.
-- Calculates precision and recall only when the uploaded file contains a recognized ground-truth label column.
-- Shows synthetic bank-to-wallet links and wallet transfers from a separate crypto CSV.
-- Can ask Gemini for a short draft based on up to 15 operations. The draft is marked for analyst review, and its operation references and numeric amounts are checked against the supplied facts.
+- Проверка структуры CSV и сводка по числу операций, счетов и общей сумме.
+- Риск-оценка операций и счетов с причинами.
+- Выбор и скачивание нескольких операций; отметка операций и счетов для проверки.
+- Поиск цепочек и колец переводов, граф связей на 1–2 шага.
+- Собственное правило «дробление и сбор» и выгрузка найденных сообществ счетов.
+- Метрики precision и recall, только если во входном файле есть поддержанная разметка.
+- Отдельная вкладка с синтетическими связями банковских счетов и криптокошельков.
+- Необязательная черновая справка Gemini. Ответ предназначен для проверки человеком.
 
-## Run on Windows
+## Запуск на Windows
 
 ```text
 python -m venv .venv
@@ -22,7 +23,7 @@ copy .env.example .env
 streamlit run app.py
 ```
 
-For Linux/macOS:
+Для Linux/macOS:
 
 ```text
 python3 -m venv .venv
@@ -31,75 +32,84 @@ pip install -r requirements.txt
 streamlit run app.py
 ```
 
-Add `GEMINI_API_KEY` to `.env` for local AI drafts. In Streamlit Community Cloud, add the key under the app's Settings / Secrets. The rest of the app works without a key. Never commit `.env` or `secrets.toml`.
+Для черновиков Gemini добавьте `GEMINI_API_KEY` в локальный `.env` или в Secrets приложения Streamlit Community Cloud. Без ключа остальные функции доступны. Не добавляйте `.env` или `secrets.toml` в GitHub.
 
-## Demo walkthrough
+## Быстрая демонстрация
 
-1. Select **Загрузить тестовый пример**. The example uses the synthetic `transactions.csv` file.
-2. Open **Риски**, select multiple operations, review their reasons, mark them if needed, and download the selected operations.
-3. Open **Граф** to inspect the account's chains, two-step neighborhood, and connected communities. Try the account report download and AI draft when a key is configured.
-4. Open **Качество**. The bundled demo has no ground-truth labels, so the app explains why precision and recall are unavailable instead of inventing them.
-5. Open **Крипто-связи**. The bundled `crypto_transactions.csv` is synthetic and includes bank-to-wallet and wallet-to-wallet events.
+1. Нажмите **«Загрузить тестовый пример»** — приложение использует синтетический `transactions.csv`.
+2. На вкладке **«Риски»** выберите несколько операций, проверьте причины, отметьте их и скачайте выбранные строки.
+3. На вкладке **«Граф»** откройте ACC0223, просмотрите цепочку дробления и сбора, затем раскройте поиск сообществ.
+4. На вкладке **«Качество»** посмотрите пояснение: без размеченных данных приложение не выдумывает precision и recall.
+5. На вкладке **«Крипто-связи»** проверьте синтетические связи из `crypto_transactions.csv`.
+6. Если настроен Gemini, запросите черновик объяснения и подчеркните, что его проверяет аналитик.
 
-## Input data
+Подробный план показа находится в `DEMO_SCRIPT.md`.
 
-The transaction CSV must contain:
+## Формат входных данных
+
+Основной CSV должен содержать столбцы:
 
 ```text
 transaction_id,timestamp,sender_account,receiver_account,amount,channel,city,sender_account_age_days
 ```
 
-Dates use `YYYY-MM-DD HH:MM:SS`; supported years are 2000 through 2100. Amounts must be positive finite numbers, account ages must be non-negative whole numbers, transaction IDs must be unique, and files are limited to 20,000 rows. Optional ground-truth columns are `label`, `is_suspicious`, or `is_fraud`.
+Дата и время задаются в формате `YYYY-MM-DD HH:MM:SS`; допустимы годы 2000–2100. Суммы должны быть положительными конечными числами, возраст счёта — неотрицательным целым числом, ID операций — уникальными. Поддерживается до 20 000 строк. Необязательные столбцы разметки: `label`, `is_suspicious` или `is_fraud`.
 
-The optional crypto CSV must contain:
+Отдельный CSV крипто-связей должен содержать:
 
 ```text
 event_type,timestamp,bank_account,wallet,other_wallet,asset,amount,direction
 ```
 
-`bank_link` connects a bank account and wallet, with `bank_to_wallet` or `wallet_to_bank` direction. `crypto_transfer` connects `wallet` to `other_wallet`. Asset amounts are shown in their stated units; the app does not convert between currencies or tokens.
+`bank_link` связывает банковский счёт и кошелёк; направление — `bank_to_wallet` или `wallet_to_bank`. `crypto_transfer` задаёт перевод из `wallet` в `other_wallet`. Суммы показаны в указанной единице; приложение не конвертирует валюты и токены.
 
-## Scoring rules
+## Правила риск-оценки
 
-The thresholds are expert-selected for the synthetic demo, not calibrated probabilities. Multiple independent findings can add five points each, capped at 100.
+Пороги выбраны экспертно по синтетическому примеру. Это не откалиброванные вероятности. Найденные независимые признаки могут добавить по 5 баллов, итог ограничен 100.
 
-| Finding | Example condition | Base score |
+| Признак | Условие в примере | Базовый балл |
 |---|---|---:|
-| Ring | Large transfers return to the starting account | 90 |
-| Split and collect (custom rule) | Large incoming amount, 3+ branches within 30 minutes, then comparable amounts converge within two hours | 92 |
-| Chain | 3+ transfers of at least 100,000 ₸, up to six hours apart, amounts 90–102% of the prior transfer | 85 |
-| Near-threshold series | 3+ transfers in a day just below a round threshold | 80 |
-| Night series | 4+ recipients within 30 minutes between 00:00 and 06:00 | 75 |
-| New account and large transfer | Account younger than 30 days and amount at least 200,000 ₸ | 70 |
-| Amount spike | At least 200,000 ₸ and at least eight times the sender's median | 45 |
-| Single night transfer | Between 00:00 and 06:00 | 20 |
+| Кольцо | Крупные переводы возвращаются на исходный счёт | 90 |
+| Дробление и сбор | Вход от 100 000 ₸ за час до дробления; не менее 3 получателей за 30 минут, ветви от 50 000 ₸; затем не менее 3 посредников переводят на общий счёт в течение 2 часов. Сумма ветвей и сбора должна составлять 70–130% от предыдущего этапа; для каждой ветви допустимо 50–150% | 92 |
+| Цепочка | Не менее 3 переводов от 100 000 ₸, паузы до 6 часов, сумма каждого — 90–102% от предыдущего перевода | 85 |
+| Серия около порога | Не менее 3 переводов за сутки на 98–100% круглого порога | 80 |
+| Ночная серия | Не менее 4 получателей за 30 минут с 00:00 до 06:00 | 75 |
+| Новый счёт и крупная сумма | Возраст счёта меньше 30 дней и сумма не менее 200 000 ₸ | 70 |
+| Скачок суммы | Не менее 200 000 ₸ и минимум в 8 раз выше медианы отправителя | 45 |
+| Одиночный ночной перевод | Перевод с 00:00 до 06:00 | 20 |
 
-City and channel do not affect the score. Sender-only rules are not attributed to a recipient's account score. The score is a review priority, not a finding of fraud.
+Город и канал не влияют на балл. Правила отправителя не приписываются счёту получателя. Балл показывает приоритет проверки, а не факт мошенничества.
 
-## AI and privacy
+## AI и приватность
 
-The Gemini request contains operation IDs, timestamps, amounts, directions, risk scores, and risk reasons for up to 15 operations. Account IDs and cities are omitted; account-like identifiers in reasons are redacted. The app checks that cited operation IDs belong to the supplied facts and that numeric amounts in the answer are present in those facts. Number words are not covered by the numeric check, so the AI text remains a draft and must be reviewed.
+В Gemini передаются ID операций, время, суммы, направления, риск-оценки и причины — не более 15 операций за запрос. Номера счетов и города исключаются; похожие на номера счетов фрагменты в причинах скрываются. Приложение проверяет, что ID операций и числовые суммы из ответа есть в переданных фактах. Числа, записанные словами, эта проверка не покрывает. Ответ AI остаётся черновиком для аналитика.
 
-## Limitations and ethical use
+## Ограничения и этика
 
-- A night-time salary or benefit batch may look unusual even when it is legitimate.
-- A vehicle purchase, loan repayment, or planned business payment can look like an amount spike, chain, or ring.
-- Slow schemes with pauses longer than six hours can be missed by the chain rule.
-- A connected graph or community shows a transaction relationship, not shared ownership or wrongdoing.
-- The included data is synthetic. There is no labelled validation set, so real-world precision and recall are unknown.
-- Do not use the score alone to accuse a person, freeze funds, or make a final decision. A human analyst reviews the underlying operations.
+- Ночная зарплата или пакет выплат может выглядеть необычно, оставаясь законным.
+- Покупка автомобиля, возврат долга или плановый бизнес-платёж могут выглядеть как скачок суммы, цепочка или кольцо.
+- Медленные схемы с паузами более шести часов могут не обнаружиться правилом цепочки.
+- Граф показывает связи переводов, но не доказывает общего владельца или нарушение.
+- Все приложенные данные синтетические. Размеченного набора для проверки нет, поэтому точность на реальных данных неизвестна.
+- Нельзя использовать риск-скор как единственное основание для обвинения, блокировки денег или окончательного решения. Операции проверяет человек.
 
-## Project files
+## Файлы проекта
 
-- `app.py` — Streamlit interface, selection, marking, exports, graph, quality metrics, and crypto view.
-- `ai_service.py` — CSV validation, scoring rules, path and split-pattern detection, and Gemini safeguards.
-- `transactions.csv` — synthetic transaction demo.
-- `results.csv` — operation-level scores for the bundled demo.
-- `crypto_transactions.csv` — synthetic bank-wallet example.
-- `TRACE_Lite_report.pdf` — short overview with the custom-rule example, AI/privacy handling, and limitations.
-- `DEMO_SCRIPT.md` — a short recording plan for the live walkthrough.
-- `.env.example` — local key template. Do not add a real `.env` to GitHub.
+- `app.py` — интерфейс Streamlit, таблицы, отметки, выгрузки, граф, метрики качества и крипто-вкладка.
+- `ai_service.py` — проверка CSV, правила оценки, поиск цепочек и защита AI-запроса.
+- `transactions.csv` — синтетический пример банковских переводов.
+- `results.csv` — оценки операций для приложенного примера.
+- `crypto_transactions.csv` — синтетический пример связей банк–кошелёк.
+- `tests/test_core.py` — проверки основных правил и форматов.
+- `DEMO_SCRIPT.md` — сценарий записи демонстрации.
+- `.env.example` — шаблон локальной настройки ключа; настоящий `.env` в GitHub не добавлять.
 
-## Verification
+## Проверка
 
-Run the local checks with `python -m unittest discover -s tests -v`. The checks cover score agreement with `results.csv`, explanations for scored accounts, account-ID redaction in AI facts, the bundled split-and-collect example, a small-payment prelude case, out-of-range dates, non-finite amounts, and app syntax. They do not call Gemini or measure real-world fraud accuracy.
+Запустите из корня проекта:
+
+```text
+python -m unittest discover -s tests -v
+```
+
+Проверки сверяют оценки с `results.csv`, причины для отмеченных счетов, отсутствие ID счетов в фактах для AI, пример дробления и сбора, обработку малого перевода перед схемой, недопустимые даты и бесконечные суммы, а также синтаксис приложения. Тесты не вызывают Gemini и не измеряют точность на реальных данных.
