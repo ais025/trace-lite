@@ -101,6 +101,13 @@ def cached_analysis(file_bytes: bytes):
     return tx, accounts, path_ids, pattern_ids
 
 
+@st.cache_data(show_spinner=False)
+def cached_pattern_scenarios(file_bytes: bytes):
+    """Replay the custom transit rule under three transparent threshold profiles."""
+    frame = ai.load_csv(io.BytesIO(file_bytes))
+    return ai.compare_split_scenarios(frame)
+
+
 def call_ai(facts: str, attempts: int | None = None) -> dict | None:
     """Вызов AI с лимитом на сессию и понятной ошибкой."""
     key = get_key()
@@ -162,8 +169,8 @@ except (ValueError, OSError) as exc:
 
 marked: set = st.session_state.setdefault("marked", set())
 marked_ops: set = st.session_state.setdefault("marked_ops", set())
-data_tab, risk_tab, graph_tab, quality_tab, crypto_tab = st.tabs(
-    ["Данные", "Риски", "Граф", "Качество", "Крипто-связи"]
+data_tab, risk_tab, graph_tab, quality_tab, crypto_tab, scenario_tab = st.tabs(
+    ["Данные", "Риски", "Граф", "Качество", "Крипто-связи", "Сценарии"]
 )
 with data_tab:
     a, b, c = st.columns(3)
@@ -174,10 +181,13 @@ with data_tab:
 with risk_tab:
     st.write(f"Высокий риск (70–100): {(tx.risk_score >= 70).sum()} операций.")
     with st.expander("Свой признак: дробление и повторный сбор средств"):
-        st.write("Система ищет крупные входящие переводы, последующее распределение средств "
-                 "между несколькими счетами и новые крупные переводы от них на один общий счёт. "
-                 "Такой рисунок может указывать на сложную цепочку посредников и помогает "
-                 "аналитику выбрать операции для проверки.")
+        st.write("Это собственное трёхэтапное правило TRACE Lite: крупный входящий перевод → "
+                 "дробление минимум на 3 счёта → сбор переводов от посредников на общего получателя. "
+                 "Проверяется не только скорость: сумма дробления и сумма сбора должны сохранять "
+                 "70–130% предыдущего этапа, а каждая ветвь — 50–150%.")
+        st.caption("Пример из демо: T000803 — 900 000 ₸ на распределитель; T000804–T000806 — "
+                   "873 000 ₸ трём посредникам; T000808–T000810 — 846 900 ₸ общему получателю. "
+                   "Сохраняется около 97% на каждом этапе. Это повод проверить цепочку, не доказательство нарушения.")
     st.subheader("Операции")
     ranked = tx.sort_values("risk_score", ascending=False)[
         ["transaction_id", "risk_score", "level", "reasons", "sender_account", "receiver_account", "amount"]]
@@ -419,3 +429,46 @@ with crypto_tab:
                     "asset": "Актив", "direction": "Направление",
                 })
                 st.dataframe(display_crypto, hide_index=True)
+
+with scenario_tab:
+    st.subheader("Лаборатория сценариев TRACE")
+    st.write("Сравните, как собственный признак «дробление и сбор» меняет находки при "
+             "строгих, текущих и поисковых настройках. Это анализ чувствительности, "
+             "а не оценка точности: без разметки нельзя посчитать ложные тревоги.")
+    scenario_results = cached_pattern_scenarios(file_bytes)
+    scenario_cols = st.columns(3)
+    for col, item in zip(scenario_cols, scenario_results):
+        col.metric(item["scenario"], f"{item['pattern_count']} схем",
+                   f"{len(item['operation_ids'])} операций")
+    baseline = next(item for item in scenario_results if item["scenario"] == "Текущий")
+    baseline_ids = set(baseline["operation_ids"])
+    rows = []
+    for item in scenario_results:
+        current_ids = set(item["operation_ids"])
+        rows.append({"Сценарий": item["scenario"], "Найдено схем": item["pattern_count"],
+                     "Операций в схемах": len(current_ids),
+                     "Новые операции к текущему": ", ".join(sorted(current_ids - baseline_ids)) or "—",
+                     "Пропущены относительно текущего": ", ".join(sorted(baseline_ids - current_ids)) or "—"})
+    st.dataframe(pd.DataFrame(rows), hide_index=True)
+    strict = next(item for item in scenario_results if item["scenario"] == "Строгий")
+    strict_keys = {(p["feed_id"], p["target"]) for p in strict["examples"]}
+    removed = [p for p in baseline["examples"] if (p["feed_id"], p["target"]) not in strict_keys]
+    if removed:
+        example = removed[0]
+        st.info(f"Пример чувствительности: строгий режим не показывает схему от {example['feed_id']} "
+                f"к {example['target']}; он ограничивает сбор 30 минутами и сужает допуск по суммам. "
+                f"Текущий режим показывает {len(example['ids'])} операций: "
+                f"{', '.join(example['ids'])}.")
+    with st.expander("Детали найденных схем"):
+        for item in scenario_results:
+            st.markdown(f"**{item['scenario']}**")
+            if not item["examples"]:
+                st.caption("При этих настройках схем не найдено.")
+            for example in item["examples"]:
+                route = (f"{example['source']} → {example['distributor']} → "
+                         f"{example['intermediaries']} посредников → {example['target']}")
+                st.write(f"{route}. Вход: {example['feed_amount']:,} ₸; "
+                         f"дробление: {example['split_amount']:,} ₸; "
+                         f"сбор: {example['merge_amount']:,} ₸. "
+                         f"Операции: {', '.join(example['ids'])}.".replace(",", " "))
+    st.caption("Сценарии не меняют риск-оценки, отметки аналитика или results.csv.")

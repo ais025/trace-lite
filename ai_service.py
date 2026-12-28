@@ -90,8 +90,8 @@ def find_paths(rows: list) -> tuple[list, list]:
     return chains, rings
 
 
-def find_bursts(rows: list) -> list[dict]:
-    """Find overlapping 30-minute activity episodes in linear time per sender."""
+def find_bursts(rows: list, window_minutes: int = 30, min_recipients: int = 3) -> list[dict]:
+    """Find overlapping outbound episodes in a configurable window."""
     by_sender: dict[str, list] = defaultdict(list)
     for row in rows:
         by_sender[row.sender_account].append(row)
@@ -107,13 +107,13 @@ def find_bursts(rows: list) -> list[dict]:
         for right, row in enumerate(items):
             recipients[row.receiver_account] += 1
             night_count += int(row.timestamp.hour < 6)
-            while (row.timestamp - items[left].timestamp).total_seconds() > 1800:
+            while (row.timestamp - items[left].timestamp).total_seconds() > window_minutes * 60:
                 recipients[items[left].receiver_account] -= 1
                 if recipients[items[left].receiver_account] == 0:
                     del recipients[items[left].receiver_account]
                 night_count -= int(items[left].timestamp.hour < 6)
                 left += 1
-            qualifies = len(recipients) >= 3
+            qualifies = len(recipients) >= min_recipients
             if qualifies:
                 if first_time is None:
                     first_time = items[left].timestamp
@@ -142,8 +142,12 @@ def find_bursts(rows: list) -> list[dict]:
     return bursts
 
 
-def find_split_merges(df: pd.DataFrame) -> list[dict]:
-    """Detect time-ordered, amount-consistent incoming → split → common collection patterns."""
+def find_split_merges(df: pd.DataFrame, *, min_intermediaries: int = 3,
+                      split_window_minutes: int = 30, feed_window_minutes: int = 60,
+                      merge_window_minutes: int = 120, min_branch_amount: float = 50_000,
+                      min_feed_amount: float = 100_000, branch_ratio: tuple = (0.5, 1.5),
+                      total_ratio: tuple = (0.7, 1.3)) -> list[dict]:
+    """Detect amount-consistent transit motifs; thresholds support what-if analysis."""
     rows = list(df.itertuples(index=False))
     outgoing: dict[str, list] = defaultdict(list)
     incoming: dict[str, list] = defaultdict(list)
@@ -151,28 +155,28 @@ def find_split_merges(df: pd.DataFrame) -> list[dict]:
         outgoing[row.sender_account].append(row)
         incoming[row.receiver_account].append(row)
     patterns, seen = [], set()
-    for burst in find_bursts(rows):
+    for burst in find_bursts(rows, split_window_minutes, min_intermediaries):
         sender, start_time = burst["sender"], burst["first_time"]
-        burst_rows = [row for row in burst["rows"] if row.amount >= 50_000]
+        burst_rows = [row for row in burst["rows"] if row.amount >= min_branch_amount]
         if not burst_rows:
             continue
         start_time = min(row.timestamp for row in burst_rows)
         receivers = {row.receiver_account for row in burst_rows}
-        if len(receivers) < 3:
+        if len(receivers) < min_intermediaries:
             continue
-        feed_candidates = [row for row in incoming.get(sender, []) if row.amount >= 100_000
-                           and 0 <= (start_time - row.timestamp).total_seconds() <= 3600]
+        feed_candidates = [row for row in incoming.get(sender, []) if row.amount >= min_feed_amount
+                           and 0 <= (start_time - row.timestamp).total_seconds() <= feed_window_minutes * 60]
         if not feed_candidates:
             continue
         later_by_target: dict[str, list] = defaultdict(list)
         for middle in receivers:
             for row in outgoing.get(middle, []):
                 delay = (row.timestamp - start_time).total_seconds()
-                if row.amount >= 50_000 and 0 < delay <= 7200:
+                if row.amount >= min_branch_amount and 0 < delay <= merge_window_minutes * 60:
                     later_by_target[row.receiver_account].append(row)
         for target, later_rows in later_by_target.items():
             mids = {row.sender_account for row in later_rows}
-            if len(mids) < 3:
+            if len(mids) < min_intermediaries:
                 continue
             split_rows = [row for row in burst_rows if row.receiver_account in mids]
             merge_rows = [row for row in later_rows if row.sender_account in mids]
@@ -180,9 +184,9 @@ def find_split_merges(df: pd.DataFrame) -> list[dict]:
             for middle in mids:
                 split_total = sum(row.amount for row in split_rows if row.receiver_account == middle)
                 merge_total = sum(row.amount for row in merge_rows if row.sender_account == middle)
-                if split_total > 0 and 0.5 <= merge_total / split_total <= 1.5:
+                if split_total > 0 and branch_ratio[0] <= merge_total / split_total <= branch_ratio[1]:
                     valid_mids.append(middle)
-            if len(valid_mids) < 3:
+            if len(valid_mids) < min_intermediaries:
                 continue
             split_rows = [row for row in split_rows if row.receiver_account in valid_mids]
             merge_rows = [row for row in merge_rows if row.sender_account in valid_mids]
@@ -191,8 +195,8 @@ def find_split_merges(df: pd.DataFrame) -> list[dict]:
             if not split_total or not merge_total:
                 continue
             feed = min(feed_candidates, key=lambda row: abs(row.amount - split_total))
-            if not (0.7 <= split_total / feed.amount <= 1.3
-                    and 0.7 <= merge_total / split_total <= 1.3):
+            if not (total_ratio[0] <= split_total / feed.amount <= total_ratio[1]
+                    and total_ratio[0] <= merge_total / split_total <= total_ratio[1]):
                 continue
             event_rows = [feed] + split_rows + merge_rows
             ids = tuple(sorted(row.transaction_id for row in event_rows))
@@ -204,6 +208,48 @@ def find_split_merges(df: pd.DataFrame) -> list[dict]:
                              "middle_accounts": sorted(valid_mids), "feed": feed,
                              "split": split_rows, "merge": merge_rows, "events": event_rows})
     return patterns
+
+
+SPLIT_SCENARIOS = {
+    "Строгий": {
+        "min_intermediaries": 3, "split_window_minutes": 15, "feed_window_minutes": 30,
+        "merge_window_minutes": 30, "branch_ratio": (0.75, 1.25), "total_ratio": (0.85, 1.15),
+    },
+    "Текущий": {},
+    "Поисковый": {
+        "min_intermediaries": 2, "split_window_minutes": 60, "feed_window_minutes": 180,
+        "merge_window_minutes": 360, "min_branch_amount": 25_000, "min_feed_amount": 50_000,
+        "branch_ratio": (0.35, 1.65), "total_ratio": (0.5, 1.5),
+    },
+}
+
+
+def compare_split_scenarios(df: pd.DataFrame) -> list[dict]:
+    """Summarize how changing analyst thresholds changes detected split/merge motifs."""
+    results = []
+    for name, settings in SPLIT_SCENARIOS.items():
+        patterns = find_split_merges(df, **settings)
+        examples = []
+        for pattern in patterns:
+            split_total = sum(row.amount for row in pattern["split"])
+            merge_total = sum(row.amount for row in pattern["merge"])
+            examples.append({
+                "source": pattern["feed"].sender_account,
+                "distributor": pattern["sender"],
+                "target": pattern["target"],
+                "intermediaries": len(pattern["middle_accounts"]),
+                "feed_id": pattern["feed"].transaction_id,
+                "split_ids": [row.transaction_id for row in pattern["split"]],
+                "merge_ids": [row.transaction_id for row in pattern["merge"]],
+                "feed_amount": int(pattern["feed"].amount),
+                "split_amount": int(split_total),
+                "merge_amount": int(merge_total),
+                "ids": sorted({row.transaction_id for row in pattern["events"]}),
+            })
+        results.append({"scenario": name, "pattern_count": len(examples),
+                        "operation_ids": sorted({tx_id for item in examples for tx_id in item["ids"]}),
+                        "examples": examples})
+    return results
 
 
 def score(df: pd.DataFrame, split_patterns: list[dict] | None = None) -> tuple[pd.DataFrame, pd.DataFrame, list]:
