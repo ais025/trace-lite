@@ -321,7 +321,7 @@ with graph_tab:
     st.download_button("Скачать отчёт по счёту CSV", account_operations.to_csv(index=False),
                        f"account_report_{account}.csv", "text/csv")
     if st.button("Объясни этот счёт"):
-        note = call_ai(ai.build_facts(tx, account))
+        note = call_ai(ai.build_facts(tx, account, paths, split_patterns))
         if note:
             st.session_state["ai_note"] = note
             st.session_state["ai_note_account"] = account
