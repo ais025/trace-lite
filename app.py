@@ -210,9 +210,8 @@ with risk_tab:
                            tx[tx.transaction_id.isin(marked_ops)].to_csv(index=False),
                            "marked_operations.csv", "text/csv")
     st.subheader("Счета")
-    st.caption("Полные причины счёта также показаны на вкладке «Граф». Зелёная отметка — счёт в списке проверки.")
-    marked_accounts = accounts.assign(on_review=accounts.account.isin(marked))
-    st.dataframe(marked_accounts.rename(columns=DISPLAY_COLUMNS), hide_index=True,
+    st.caption("Отмечайте счёт для проверки на вкладке «Граф». Полные причины показаны там же.")
+    st.dataframe(accounts.rename(columns=DISPLAY_COLUMNS), hide_index=True,
                  column_config={"Причины риска": st.column_config.TextColumn("Причины риска", width="large")})
     st.download_button("Скачать results.csv",
                        tx.sort_values("transaction_id")[["transaction_id", "risk_score"]].to_csv(index=False),
